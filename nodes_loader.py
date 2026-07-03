@@ -36,6 +36,7 @@ except ImportError:
     from pipeline_qwenimage_edit_plus import QwenImageEditPlusPipeline
 
 PIPELINE_DTYPE = torch.bfloat16
+OFFLOAD_MODES = ("keep_loaded", "model_cpu_offload", "sequential_cpu_offload")
 
 # text encoder + vae are shared across architectures (same base Qwen-Image-Edit family);
 # only the transformer checkpoint and the two TeleStyleV2 LoRAs are architecture-specific.
@@ -195,7 +196,67 @@ def _load_state_dict(path, dtype):
     return {k: v.to(dtype=dtype) for k, v in sd.items()}
 
 
-def _build_pipeline(transformer_path, text_encoder_path, vae_path, style_lora_path, speed_lora_path, device):
+def _resolve_asset_paths(architecture):
+    arch = ARCHITECTURES[architecture]
+    transformer_path = _ensure_transformer(
+        arch["transformer_file"], arch["transformer_single_file_repo"], arch["transformer_sharded_repo"]
+    )
+    text_encoder_path = _ensure_text_encoder(TEXT_ENCODER_FILE)
+    vae_path = _ensure_vae(VAE_FILE)
+    style_lora_path = _ensure_lora(arch["style_lora"], arch["style_lora"])
+    speed_lora_path = _ensure_lora(arch["speed_lora"], arch["speed_lora"])
+    resolved = {
+        "architecture": architecture,
+        "transformer_path": transformer_path,
+        "text_encoder_path": text_encoder_path,
+        "vae_path": vae_path,
+        "style_lora_path": style_lora_path,
+        "speed_lora_path": speed_lora_path,
+    }
+    for label, path in (
+        ("transformer", transformer_path),
+        ("text_encoder", text_encoder_path),
+        ("vae", vae_path),
+        ("style_lora", style_lora_path),
+        ("speed_lora", speed_lora_path),
+    ):
+        if not path or not os.path.isfile(path):
+            raise FileNotFoundError(f"{label}: could not find or download {path}")
+    return resolved
+
+
+def _configure_runtime_residency(pipe, resolved_device, offload_mode):
+    pipe.resolved_device = resolved_device
+    pipe.offload_mode = offload_mode
+
+    if resolved_device == "cpu" or offload_mode == "keep_loaded":
+        pipe.to(resolved_device)
+        return
+
+    if offload_mode == "model_cpu_offload":
+        try:
+            pipe.enable_model_cpu_offload(device=resolved_device)
+            return
+        except Exception as exc:
+            raise RuntimeError(
+                "Failed to enable model CPU offload. Install/configure diffusers offload dependencies "
+                "or switch offload_mode back to keep_loaded."
+            ) from exc
+
+    if offload_mode == "sequential_cpu_offload":
+        try:
+            pipe.enable_sequential_cpu_offload(device=resolved_device)
+            return
+        except Exception as exc:
+            raise RuntimeError(
+                "Failed to enable sequential CPU offload. Install/configure diffusers offload dependencies "
+                "or switch offload_mode back to keep_loaded."
+            ) from exc
+
+    raise ValueError(f"Unknown offload_mode: {offload_mode}")
+
+
+def _build_pipeline(asset_paths, device, offload_mode):
     resolved_device = resolve_device(device)
 
     vae_dir = os.path.join(ASSET_MODEL_DIR, "vae")
@@ -212,7 +273,7 @@ def _build_pipeline(transformer_path, text_encoder_path, vae_path, style_lora_pa
     # transformer weights are already in diffusers' own QwenImageTransformer2DModel key
     # layout (this is literally the same file app.py's from_pretrained() reads), so this
     # is a plain single load - no comfy involved, no second copy of anything.
-    transformer_sd = _load_state_dict(transformer_path, PIPELINE_DTYPE)
+    transformer_sd = _load_state_dict(asset_paths["transformer_path"], PIPELINE_DTYPE)
     transformer_module.load_state_dict(transformer_sd, strict=True, assign=True)
     del transformer_sd
 
@@ -232,7 +293,7 @@ def _build_pipeline(transformer_path, text_encoder_path, vae_path, style_lora_pa
     # encoder.downsamples.N...), not diffusers' AutoencoderKLQwenImage layout - reuse the
     # same structural remapping the old comfy-socket bridge used, just fed a plain state
     # dict here instead of a live comfy VAE object.
-    vae_raw_sd = _load_state_dict(vae_path, PIPELINE_DTYPE)
+    vae_raw_sd = _load_state_dict(asset_paths["vae_path"], PIPELINE_DTYPE)
     vae_sd = vae_convert.convert_and_validate(
         vae_raw_sd,
         vae_module,
@@ -246,7 +307,7 @@ def _build_pipeline(transformer_path, text_encoder_path, vae_path, style_lora_pa
     # unlike a comfy CLIP object (conditioning-only, never carries lm_head), this flat file
     # is the same checkpoint app.py loads directly and includes lm_head - so the
     # prompt-enhancer (infer_with_content_prompt/infer_with_style_prompt) works here.
-    text_encoder_sd = _load_state_dict(text_encoder_path, PIPELINE_DTYPE)
+    text_encoder_sd = _load_state_dict(asset_paths["text_encoder_path"], PIPELINE_DTYPE)
     text_encoder_module, te_loading_info = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         None,
         config=text_encoder_config,
@@ -279,11 +340,10 @@ def _build_pipeline(transformer_path, text_encoder_path, vae_path, style_lora_pa
     )
     pipe.set_progress_bar_config(disable=True)
     pipe.has_lm_head = has_lm_head
-    pipe.resolved_device = resolved_device
-    pipe.to(resolved_device)
+    _configure_runtime_residency(pipe, resolved_device, offload_mode)
 
-    pipe.load_lora_weights(style_lora_path, adapter_name="style")
-    pipe.load_lora_weights(speed_lora_path, adapter_name="dmd")
+    pipe.load_lora_weights(asset_paths["style_lora_path"], adapter_name="style")
+    pipe.load_lora_weights(asset_paths["speed_lora_path"], adapter_name="dmd")
     pipe.set_adapters(["style", "dmd"], adapter_weights=[1.0, 1.0])
     pipe.fuse_lora(adapter_names=["style", "dmd"], lora_scale=1.0)
     pipe.unload_lora_weights()
@@ -297,6 +357,7 @@ class QwenTeleStyleLoader:
             "required": {
                 "architecture": (list(ARCHITECTURES.keys()), {"default": "2509"}),
                 "device": (["cuda", "cpu", "auto"], {"default": "cuda" if torch.cuda.is_available() else "cpu"}),
+                "offload_mode": (list(OFFLOAD_MODES), {"default": "keep_loaded"}),
             },
         }
 
@@ -305,38 +366,45 @@ class QwenTeleStyleLoader:
     FUNCTION = "load"
     CATEGORY = "image/TeleStyleV2"
 
-    def load(self, architecture, device):
+    def load(self, architecture, device, offload_mode):
         resolved_device = resolve_device(device)
-        arch = ARCHITECTURES[architecture]
+        asset_paths = _resolve_asset_paths(architecture)
 
-        transformer_path = _ensure_transformer(
-            arch["transformer_file"], arch["transformer_single_file_repo"], arch["transformer_sharded_repo"]
+        cache_key = (
+            asset_paths["transformer_path"],
+            asset_paths["text_encoder_path"],
+            asset_paths["vae_path"],
+            asset_paths["style_lora_path"],
+            asset_paths["speed_lora_path"],
+            resolved_device,
+            offload_mode,
         )
-        text_encoder_path = _ensure_text_encoder(TEXT_ENCODER_FILE)
-        vae_path = _ensure_vae(VAE_FILE)
-        style_lora_path = _ensure_lora(arch["style_lora"], arch["style_lora"])
-        speed_lora_path = _ensure_lora(arch["speed_lora"], arch["speed_lora"])
-        for label, path in (
-            ("transformer", transformer_path),
-            ("text_encoder", text_encoder_path),
-            ("vae", vae_path),
-            ("style_lora", style_lora_path),
-            ("speed_lora", speed_lora_path),
-        ):
-            if not path or not os.path.isfile(path):
-                raise FileNotFoundError(f"{label}: could not find or download {path}")
-
-        cache_key = (transformer_path, text_encoder_path, vae_path, style_lora_path, speed_lora_path, resolved_device)
         with _PIPELINE_LOCK:
             if _PIPELINE_CACHE["key"] == cache_key and _PIPELINE_CACHE["pipe"] is not None:
-                return (_PIPELINE_CACHE["pipe"],)
+                return (
+                    {
+                        "mode": "standalone",
+                        "pipe": _PIPELINE_CACHE["pipe"],
+                        "resolved_device": resolved_device,
+                        "offload_mode": offload_mode,
+                        "architecture": architecture,
+                    },
+                )
 
         clear_pipeline_cache()
-        pipe = _build_pipeline(transformer_path, text_encoder_path, vae_path, style_lora_path, speed_lora_path, device)
+        pipe = _build_pipeline(asset_paths, device, offload_mode)
         with _PIPELINE_LOCK:
             _PIPELINE_CACHE["key"] = cache_key
             _PIPELINE_CACHE["pipe"] = pipe
-        return (pipe,)
+        return (
+            {
+                "mode": "standalone",
+                "pipe": pipe,
+                "resolved_device": resolved_device,
+                "offload_mode": offload_mode,
+                "architecture": architecture,
+            },
+        )
 
 
 class QwenTeleStyleUnload:

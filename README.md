@@ -6,9 +6,10 @@ weights are read directly from ComfyUI's own model folders.
 
 Nodes:
 
-- `Qwen TeleStyle Loader` - pick an `architecture` (`2509` or `2511`) and a `device`. Resolves
-  (downloading from HuggingFace if missing) the transformer, text encoder, VAE, and the two
-  TeleStyleV2 LoRAs, builds the pipeline once, and outputs it as a `TELESTYLE_MODELS` socket.
+- `Qwen TeleStyle Loader` - pick an `architecture` (`2509` or `2511`), a `device`, and an
+  `offload_mode`. Resolves (downloading from HuggingFace if missing) the transformer, text
+  encoder, VAE, and the two TeleStyleV2 LoRAs, builds the pipeline once, and outputs it as a
+  `TELESTYLE_MODELS` socket.
 - `Qwen TeleStyle Apply` - takes that `models` socket plus `content_ref`/`style_ref` images
   and the usual generation controls (`prompt`, `seed`, `cfg`, `steps`, `minedge`,
   `infer_with_content_prompt`/`infer_with_style_prompt`). Its generation logic is app.py's
@@ -39,3 +40,14 @@ architecture entirely.
 `infer_with_content_prompt`/`infer_with_style_prompt` (the Qwen-VL prompt-enhancer) work here
 because the text encoder file loaded includes `lm_head` - a live comfy CLIP object never
 carries it (comfy only keeps the LLM for conditioning, not generation).
+
+Loader `offload_mode` options:
+
+- `keep_loaded` - current behavior: keep the whole TeleStyle pipeline resident on the selected
+  device.
+- `model_cpu_offload` - let diffusers move whole modules between CPU and the selected device.
+- `sequential_cpu_offload` - more aggressive offload, usually lower VRAM and slower.
+
+The loader now returns a structured `TELESTYLE_MODELS` runtime handle internally instead of a
+bare pipeline object. `Qwen TeleStyle Apply` still accepts that socket the same way in the
+graph, but the refactor makes it easier to add future non-standalone runtime modes.

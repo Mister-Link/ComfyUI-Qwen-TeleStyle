@@ -45,6 +45,15 @@ def _tensor_from_pil(image: Image.Image) -> torch.Tensor:
     return torch.from_numpy(array).unsqueeze(0)
 
 
+def _resolve_runtime(models):
+    if isinstance(models, dict):
+        pipe = models.get("pipe")
+        if pipe is None:
+            raise ValueError("TELESTYLE_MODELS handle is missing 'pipe'.")
+        return models, pipe
+    return {"mode": "legacy", "pipe": models}, models
+
+
 class QwenTeleStyleApply:
     @classmethod
     def INPUT_TYPES(cls):
@@ -89,7 +98,7 @@ class QwenTeleStyleApply:
         content_ref=None,
         style_ref=None,
     ):
-        pipe = models
+        runtime, pipe = _resolve_runtime(models)
         if content_ref is None and style_ref is None:
             raise ValueError("Connect at least one of content_ref or style_ref.")
         if (infer_content_prompt or infer_style_prompt) and not pipe.has_lm_head:
@@ -98,7 +107,7 @@ class QwenTeleStyleApply:
                 "can't run infer_content_prompt/infer_style_prompt. Write the prompt "
                 "manually instead, or disable these toggles."
             )
-        device = pipe.resolved_device
+        device = runtime.get("resolved_device", getattr(pipe, "resolved_device", "cpu"))
 
         # from here down this is app.py's infer(), unmodified line-for-line except the
         # gradio-numpy inputs are swapped for comfy IMAGE tensors converted just above the
@@ -217,10 +226,13 @@ class QwenTeleStyleApply:
             prompt = prompt.replace(style_prompt.strip(), "")
         prompt = prompt.strip(",")
 
+        generator = torch.Generator(device=device if device != "cpu" else "cpu")
+        generator.manual_seed(seed)
+
         pipe_inputs = {
             "image": images,
             "prompt": prompt,
-            "generator": torch.manual_seed(seed),
+            "generator": generator,
             "true_cfg_scale": cfg,
             "negative_prompt": " ",
             "num_inference_steps": steps,
