@@ -14,6 +14,7 @@ than VRAM, like this one: 62GB RAM vs 97GB VRAM).
 import gc
 import json
 import os
+import shutil
 import threading
 
 import torch
@@ -98,19 +99,33 @@ def resolve_device(device):
     return device
 
 
-def _ensure_single_file(folder_name, filename, repo_id, repo_file):
-    existing = _existing_path(folder_name, filename)
-    if existing is not None:
-        return existing
+def _materialize_file(source_path, target_path):
+    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+    temp_path = f"{target_path}.tmp"
+    if os.path.lexists(temp_path):
+        os.unlink(temp_path)
+    shutil.copy2(source_path, temp_path)
+    os.replace(temp_path, target_path)
+
+
+def _materialize_existing_or_downloaded(existing_path, target_path, repo_id, repo_file):
+    if existing_path is not None and not os.path.islink(existing_path):
+        return existing_path
 
     from huggingface_hub import hf_hub_download
 
-    target_path = _download_target_path(folder_name, filename)
-    os.makedirs(os.path.dirname(target_path), exist_ok=True)
     downloaded = hf_hub_download(repo_id=repo_id, filename=repo_file)
-    if os.path.abspath(downloaded) != os.path.abspath(target_path):
-        os.symlink(downloaded, target_path)
-    return target_path
+    destination = existing_path or target_path
+    if os.path.islink(destination):
+        os.unlink(destination)
+    _materialize_file(downloaded, destination)
+    return destination
+
+
+def _ensure_single_file(folder_name, filename, repo_id, repo_file):
+    existing = _existing_path(folder_name, filename)
+    target_path = _download_target_path(folder_name, filename)
+    return _materialize_existing_or_downloaded(existing, target_path, repo_id, repo_file)
 
 
 def _ensure_lora(filename, repo_file):
@@ -127,19 +142,14 @@ def _ensure_vae(filename):
 
 def _ensure_transformer(filename, single_file_repo, sharded_repo):
     existing = _existing_path("diffusion_models", filename)
-    if existing is not None:
+    if existing is not None and not os.path.islink(existing):
         return existing
     target_path = _download_target_path("diffusion_models", filename)
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
     if single_file_repo:
         # pre-merged single file - a plain download, same as any other model file.
-        from huggingface_hub import hf_hub_download
-
-        downloaded = hf_hub_download(repo_id=single_file_repo, filename=filename)
-        if os.path.abspath(downloaded) != os.path.abspath(target_path):
-            os.symlink(downloaded, target_path)
-        return target_path
+        return _materialize_existing_or_downloaded(existing, target_path, single_file_repo, filename)
 
     # no pre-merged repo configured - fetch the original sharded release and merge once.
     from huggingface_hub import snapshot_download
