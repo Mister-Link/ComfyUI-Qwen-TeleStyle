@@ -16,6 +16,7 @@ import json
 import os
 import shutil
 import threading
+from types import SimpleNamespace
 
 import torch
 from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
@@ -196,6 +197,51 @@ def _load_state_dict(path, dtype):
     return {k: v.to(dtype=dtype) for k, v in sd.items()}
 
 
+class _ComfyExternalVAEEncodeOutput:
+    def __init__(self, latents):
+        self.latents = latents
+
+
+class _ComfyExternalVAEAdapter:
+    def __init__(self, comfy_vae, vae_config):
+        self._comfy_vae = comfy_vae
+        self.config = SimpleNamespace(**vae_config)
+        self.temperal_downsample = vae_config.get("temperal_downsample", [])
+        self.dtype = getattr(comfy_vae, "vae_dtype", PIPELINE_DTYPE)
+
+    def encode(self, image):
+        import comfy.model_management
+
+        with comfy.model_management.cuda_device_context(self._comfy_vae.device):
+            memory_used = self._comfy_vae.memory_used_encode(image.shape, self._comfy_vae.vae_dtype)
+            comfy.model_management.load_models_gpu(
+                [self._comfy_vae.patcher],
+                memory_required=memory_used,
+                force_full_load=self._comfy_vae.disable_offload,
+            )
+            latents = self._comfy_vae.first_stage_model.encode(
+                image.to(device=self._comfy_vae.device, dtype=self._comfy_vae.vae_dtype)
+            )
+        return _ComfyExternalVAEEncodeOutput(latents.to(dtype=self.dtype))
+
+    def decode(self, latents, return_dict=False):
+        import comfy.model_management
+
+        with comfy.model_management.cuda_device_context(self._comfy_vae.device):
+            memory_used = self._comfy_vae.memory_used_decode(latents.shape, self._comfy_vae.vae_dtype)
+            comfy.model_management.load_models_gpu(
+                [self._comfy_vae.patcher],
+                memory_required=memory_used,
+                force_full_load=self._comfy_vae.disable_offload,
+            )
+            image = self._comfy_vae.first_stage_model.decode(
+                latents.to(device=self._comfy_vae.device, dtype=self._comfy_vae.vae_dtype)
+            )
+        if return_dict:
+            return {"sample": image}
+        return (image,)
+
+
 def _resolve_asset_paths(architecture):
     arch = ARCHITECTURES[architecture]
     transformer_path = _ensure_transformer(
@@ -256,7 +302,7 @@ def _configure_runtime_residency(pipe, resolved_device, offload_mode):
     raise ValueError(f"Unknown offload_mode: {offload_mode}")
 
 
-def _build_pipeline(asset_paths, device, offload_mode):
+def _build_pipeline(asset_paths, device, offload_mode, external_vae=None):
     resolved_device = resolve_device(device)
 
     vae_dir = os.path.join(ASSET_MODEL_DIR, "vae")
@@ -265,7 +311,7 @@ def _build_pipeline(asset_paths, device, offload_mode):
 
     with torch.device("meta"):
         vae_config = AutoencoderKLQwenImage.load_config(vae_dir)
-        vae_module = AutoencoderKLQwenImage.from_config(vae_config)
+        vae_module = None if external_vae is not None else AutoencoderKLQwenImage.from_config(vae_config)
         transformer_config = QwenImageTransformer2DModel.load_config(transformer_dir)
         transformer_module = QwenImageTransformer2DModel.from_config(transformer_config)
         text_encoder_config = AutoConfig.from_pretrained(text_encoder_dir)
@@ -293,16 +339,19 @@ def _build_pipeline(asset_paths, device, offload_mode):
     # encoder.downsamples.N...), not diffusers' AutoencoderKLQwenImage layout - reuse the
     # same structural remapping the old comfy-socket bridge used, just fed a plain state
     # dict here instead of a live comfy VAE object.
-    vae_raw_sd = _load_state_dict(asset_paths["vae_path"], PIPELINE_DTYPE)
-    vae_sd = vae_convert.convert_and_validate(
-        vae_raw_sd,
-        vae_module,
-        dim_mult=vae_config.get("dim_mult", [1, 2, 4, 4]),
-        num_res_blocks=vae_config.get("num_res_blocks", 2),
-        attn_scales=vae_config.get("attn_scales", []),
-    )
-    vae_module.load_state_dict(vae_sd, strict=True, assign=True)
-    del vae_raw_sd, vae_sd
+    if external_vae is None:
+        vae_raw_sd = _load_state_dict(asset_paths["vae_path"], PIPELINE_DTYPE)
+        vae_sd = vae_convert.convert_and_validate(
+            vae_raw_sd,
+            vae_module,
+            dim_mult=vae_config.get("dim_mult", [1, 2, 4, 4]),
+            num_res_blocks=vae_config.get("num_res_blocks", 2),
+            attn_scales=vae_config.get("attn_scales", []),
+        )
+        vae_module.load_state_dict(vae_sd, strict=True, assign=True)
+        del vae_raw_sd, vae_sd
+    else:
+        vae_module = _ComfyExternalVAEAdapter(external_vae, vae_config)
 
     # unlike a comfy CLIP object (conditioning-only, never carries lm_head), this flat file
     # is the same checkpoint app.py loads directly and includes lm_head - so the
@@ -403,6 +452,69 @@ class QwenTeleStyleLoader:
                 "resolved_device": resolved_device,
                 "offload_mode": offload_mode,
                 "architecture": architecture,
+                "shared_components": (),
+            },
+        )
+
+
+class QwenTeleStyleSharedVAELoader:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "vae": ("VAE",),
+                "architecture": (list(ARCHITECTURES.keys()), {"default": "2509"}),
+                "device": (["cuda", "cpu", "auto"], {"default": "cuda" if torch.cuda.is_available() else "cpu"}),
+                "offload_mode": (list(OFFLOAD_MODES), {"default": "keep_loaded"}),
+            },
+        }
+
+    RETURN_TYPES = ("TELESTYLE_MODELS",)
+    RETURN_NAMES = ("models",)
+    FUNCTION = "load"
+    CATEGORY = "image/TeleStyleV2/experimental"
+
+    def load(self, vae, architecture, device, offload_mode):
+        resolved_device = resolve_device(device)
+        asset_paths = _resolve_asset_paths(architecture)
+        vae_cache_token = id(getattr(vae, "patcher", vae))
+
+        cache_key = (
+            asset_paths["transformer_path"],
+            asset_paths["text_encoder_path"],
+            "external_vae",
+            vae_cache_token,
+            asset_paths["style_lora_path"],
+            asset_paths["speed_lora_path"],
+            resolved_device,
+            offload_mode,
+        )
+        with _PIPELINE_LOCK:
+            if _PIPELINE_CACHE["key"] == cache_key and _PIPELINE_CACHE["pipe"] is not None:
+                return (
+                    {
+                        "mode": "standalone_external_vae",
+                        "pipe": _PIPELINE_CACHE["pipe"],
+                        "resolved_device": resolved_device,
+                        "offload_mode": offload_mode,
+                        "architecture": architecture,
+                        "shared_components": ("vae",),
+                    },
+                )
+
+        clear_pipeline_cache()
+        pipe = _build_pipeline(asset_paths, device, offload_mode, external_vae=vae)
+        with _PIPELINE_LOCK:
+            _PIPELINE_CACHE["key"] = cache_key
+            _PIPELINE_CACHE["pipe"] = pipe
+        return (
+            {
+                "mode": "standalone_external_vae",
+                "pipe": pipe,
+                "resolved_device": resolved_device,
+                "offload_mode": offload_mode,
+                "architecture": architecture,
+                "shared_components": ("vae",),
             },
         )
 
@@ -424,10 +536,12 @@ class QwenTeleStyleUnload:
 
 NODE_CLASS_MAPPINGS = {
     "Qwen TeleStyle Loader": QwenTeleStyleLoader,
+    "Qwen TeleStyle Loader (Shared VAE Experimental)": QwenTeleStyleSharedVAELoader,
     "Qwen TeleStyle Unload": QwenTeleStyleUnload,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "Qwen TeleStyle Loader": "Qwen TeleStyle Loader",
+    "Qwen TeleStyle Loader (Shared VAE Experimental)": "Qwen TeleStyle Loader (Shared VAE Experimental)",
     "Qwen TeleStyle Unload": "Qwen TeleStyle Unload",
 }

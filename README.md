@@ -10,6 +10,9 @@ Nodes:
   `offload_mode`. Resolves (downloading from HuggingFace if missing) the transformer, text
   encoder, VAE, and the two TeleStyleV2 LoRAs, builds the pipeline once, and outputs it as a
   `TELESTYLE_MODELS` socket.
+- `Qwen TeleStyle Loader (Shared VAE Experimental)` - same as above, but reuses an upstream
+  Comfy `VAE` object for encode/decode instead of instantiating TeleStyle's own VAE module.
+  This is opt-in and intended for careful testing; the default loader remains the reference path.
 - `Qwen TeleStyle Apply` - takes that `models` socket plus `content_ref`/`style_ref` images
   and the usual generation controls (`prompt`, `seed`, `cfg`, `steps`, `minedge`,
   `infer_with_content_prompt`/`infer_with_style_prompt`). Its generation logic is app.py's
@@ -51,3 +54,11 @@ Loader `offload_mode` options:
 The loader now returns a structured `TELESTYLE_MODELS` runtime handle internally instead of a
 bare pipeline object. `Qwen TeleStyle Apply` still accepts that socket the same way in the
 graph, but the refactor makes it easier to add future non-standalone runtime modes.
+
+Experimental shared-VAE notes:
+
+- This only attempts to share the VAE. The transformer and text path remain TeleStyle-owned.
+- The default `Qwen TeleStyle Loader` path is still the reference implementation for output
+  stability.
+- Use the experimental loader only when the workflow already has the matching Qwen/Wan VAE
+  resident and you want to trade some certainty for lower duplicated residency.
