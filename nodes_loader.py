@@ -92,6 +92,9 @@ def _existing_path(folder_name, filename):
 
 
 def _download_target_path(folder_name, filename):
+    models_dir = getattr(folder_paths, "models_dir", None)
+    if models_dir:
+        return os.path.join(models_dir, folder_name, filename)
     return os.path.join(folder_paths.get_folder_paths(folder_name)[-1], filename)
 
 
@@ -112,7 +115,10 @@ def _materialize_file(source_path, target_path):
 
 def _materialize_existing_or_downloaded(existing_path, target_path, repo_id, repo_file):
     if existing_path is not None and not os.path.islink(existing_path):
-        return existing_path
+        if os.path.abspath(existing_path) == os.path.abspath(target_path):
+            return existing_path
+        _materialize_file(existing_path, target_path)
+        return target_path
 
     from huggingface_hub import hf_hub_download
 
