@@ -57,7 +57,7 @@ ARCHITECTURES = {
     "2509": {
         "transformer_file": "Qwen-Image-Edit-2509.safetensors",
         # pre-merged single file (this pack's own repo) - no shard download/merge needed.
-        "transformer_single_file_repo": "troopa/TeleStyleV2-Qwen-Image-Edit-2509",
+        "transformer_single_file_repo": "troopa/Qwen-Image-Edit-2509",
         # fallback if the repo above is ever unavailable: merge from the original shards.
         "transformer_sharded_repo": "Qwen/Qwen-Image-Edit-2509",
         "style_lora": "diffusers-TeleStyleV2-QIE-2509-Lora-bf16.safetensors",
@@ -65,7 +65,7 @@ ARCHITECTURES = {
     },
     "2511": {
         "transformer_file": "Qwen-Image-Edit-2511.safetensors",
-        "transformer_single_file_repo": None,
+        "transformer_single_file_repo": "troopa/Qwen-Image-Edit-2511",
         "transformer_sharded_repo": "Qwen/Qwen-Image-Edit-2511",
         "style_lora": "diffusers-TeleStyleV2-QIE-2511-Lora-bf16.safetensors",
         "speed_lora": "QIE-2511-Lightning-4steps-V1.0-bf16.safetensors",

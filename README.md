@@ -25,9 +25,10 @@ Expected files (auto-downloaded on first use if missing):
 
 - transformer (2509): `models/diffusion_models/Qwen-Image-Edit-2509.safetensors` - pulled as a
   single pre-merged file from
-  [troopa/TeleStyleV2-Qwen-Image-Edit-2509](https://huggingface.co/troopa/TeleStyleV2-Qwen-Image-Edit-2509).
-- transformer (2511): `models/diffusion_models/Qwen-Image-Edit-2511.safetensors` - no
-  pre-merged repo yet, so this one still downloads the original shards and merges them once.
+  [troopa/Qwen-Image-Edit-2509](https://huggingface.co/troopa/Qwen-Image-Edit-2509).
+- transformer (2511): `models/diffusion_models/Qwen-Image-Edit-2511.safetensors` - pulled as a
+  single pre-merged file from
+  [troopa/Qwen-Image-Edit-2511](https://huggingface.co/troopa/Qwen-Image-Edit-2511).
 - text encoder: `models/text_encoders/qwen_2.5_vl_7b.safetensors` (shared across architectures)
 - vae: `models/vae/qwen_image_vae.safetensors` (shared across architectures)
 - style LoRA: `models/loras/diffusers-TeleStyleV2-QIE-2509-Lora-bf16.safetensors` (or `-2511`)
