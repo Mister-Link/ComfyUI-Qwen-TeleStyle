@@ -226,13 +226,10 @@ class QwenTeleStyleApply:
             prompt = prompt.replace(style_prompt.strip(), "")
         prompt = prompt.strip(",")
 
-        generator = torch.Generator(device=device if device != "cpu" else "cpu")
-        generator.manual_seed(seed)
-
         pipe_inputs = {
             "image": images,
             "prompt": prompt,
-            "generator": generator,
+            "generator": torch.manual_seed(seed),
             "true_cfg_scale": cfg,
             "negative_prompt": " ",
             "num_inference_steps": steps,
